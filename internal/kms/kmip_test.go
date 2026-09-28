@@ -24,6 +24,6 @@ import (
 
 func TestKMIPKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeKMIP]
+	_, ok := kmsManager.lookupProvider(kmsTypeKMIP)
 	require.True(t, ok)
 }

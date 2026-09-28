@@ -24,6 +24,6 @@ import (
 
 func TestAzureKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeAzure]
+	_, ok := kmsManager.lookupProvider(kmsTypeAzure)
 	require.True(t, ok)
 }

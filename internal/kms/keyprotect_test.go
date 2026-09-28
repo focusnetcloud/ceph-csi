@@ -24,6 +24,6 @@ import (
 
 func TestKeyProtectMetadataKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeKeyProtectMetadata]
+	_, ok := kmsManager.lookupProvider(kmsTypeKeyProtectMetadata)
 	require.True(t, ok)
 }

@@ -19,7 +19,9 @@ package util
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"path"
@@ -223,12 +225,34 @@ func generateNewEncryptionPassphrase(length int) (string, error) {
 	return base64.URLEncoding.EncodeToString(bytesPassphrase), nil
 }
 
-// VolumeMapper returns file name and it's path to where encrypted device should be open.
+// VolumeMapper returns the name and path for an encrypted device mapping.
 func VolumeMapper(volumeID string) (string, string) {
-	mapperFile := mapperFilePrefix + volumeID
+	// Keep the mapper short enough that cryptsetup's generated DM-UUID is
+	// not truncated by the device-mapper 128-byte limit.
+	digest := sha256.Sum256([]byte(volumeID))
+	mapperFile := mapperFilePrefix + hex.EncodeToString(digest[:])
 	mapperFilePath := path.Join(mapperFilePathPrefix, mapperFile)
 
 	return mapperFile, mapperFilePath
+}
+
+func logCryptsetupResult(ctx context.Context, operation, target, stdErr string, err error) {
+	stdErr = strings.TrimSpace(stdErr)
+	if err != nil {
+		log.ErrorLog(ctx, "cryptsetup failed to %s %q (%v): %s", operation, target, err, stdErr)
+
+		return
+	}
+	if stdErr == "" {
+		return
+	}
+	if strings.Contains(stdErr, "DM-UUID") && strings.Contains(stdErr, "was truncated") {
+		log.DebugLog(ctx, "cryptsetup %s warning for %q: %s", operation, target, stdErr)
+
+		return
+	}
+
+	log.WarningLog(ctx, "cryptsetup %s warning for %q: %s", operation, target, stdErr)
 }
 
 // EncryptVolume encrypts provided device with LUKS.
@@ -239,9 +263,7 @@ func EncryptVolume(ctx context.Context, devicePath, passphrase string, cipher *c
 		log.UsefulLog(ctx, "current encryption configuration is: %v", recommendation)
 	}
 	_, stdErr, err := luks.Format(devicePath, passphrase, cipher)
-	if err != nil || stdErr != "" {
-		log.ErrorLog(ctx, "failed to encrypt device %q with LUKS (%v): %s", devicePath, err, stdErr)
-	}
+	logCryptsetupResult(ctx, "format", devicePath, stdErr, err)
 
 	return err
 }
@@ -250,9 +272,7 @@ func EncryptVolume(ctx context.Context, devicePath, passphrase string, cipher *c
 func OpenEncryptedVolume(ctx context.Context, devicePath, mapperFile, passphrase string) error {
 	log.DebugLog(ctx, "Opening device %q with LUKS on %q", devicePath, mapperFile)
 	_, stdErr, err := luks.Open(devicePath, mapperFile, passphrase)
-	if err != nil || stdErr != "" {
-		log.ErrorLog(ctx, "failed to open device %q (%v): %s", devicePath, err, stdErr)
-	}
+	logCryptsetupResult(ctx, "open", devicePath, stdErr, err)
 
 	return err
 }
@@ -270,9 +290,7 @@ func ResizeEncryptedVolume(ctx context.Context, mapperFile string) error {
 		return fmt.Errorf("cannot resize block device (%s) because integrity mode is enabled", mapperFile)
 	}
 	_, stdErr, err := luks.Resize(mapperFile)
-	if err != nil || stdErr != "" {
-		log.ErrorLog(ctx, "failed to resize LUKS device %q (%v): %s", mapperFile, err, stdErr)
-	}
+	logCryptsetupResult(ctx, "resize", mapperFile, stdErr, err)
 
 	return err
 }
@@ -281,9 +299,7 @@ func ResizeEncryptedVolume(ctx context.Context, mapperFile string) error {
 func CloseEncryptedVolume(ctx context.Context, mapperFile string) error {
 	log.DebugLog(ctx, "Closing LUKS device %q", mapperFile)
 	_, stdErr, err := luks.Close(mapperFile)
-	if err != nil || stdErr != "" {
-		log.ErrorLog(ctx, "failed to close LUKS device %q (%v): %s", mapperFile, err, stdErr)
-	}
+	logCryptsetupResult(ctx, "close", mapperFile, stdErr, err)
 
 	return err
 }

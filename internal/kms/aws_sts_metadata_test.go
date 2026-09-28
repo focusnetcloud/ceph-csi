@@ -24,6 +24,6 @@ import (
 
 func TestAWSSTSMetadataKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeAWSSTSMetadata]
+	_, ok := kmsManager.lookupProvider(kmsTypeAWSSTSMetadata)
 	require.True(t, ok)
 }

@@ -19,6 +19,22 @@ RUN dnf -y update --nobest \
        && dnf clean all \
        && rm -rf /var/cache/yum
 
+ARG SETUPTOOLS_VERSION=82.0.1
+COPY deploy/cephcsi/image/setuptools-requirements.txt /tmp/setuptools-requirements.txt
+RUN dnf -y install python3-pip \
+    && python3 -m pip install --no-cache-dir --no-deps --require-hashes \
+        --requirement /tmp/setuptools-requirements.txt \
+    && rm -rf /usr/lib/python3.9/site-packages/setuptools \
+        /usr/lib/python3.9/site-packages/setuptools-*.dist-info \
+        /usr/lib/python3.9/site-packages/_distutils_hack \
+        /usr/lib/python3.9/site-packages/distutils-precedence.pth \
+        /tmp/setuptools-requirements.txt \
+    && python3 -c "import setuptools; print(setuptools.__version__)" \
+        | grep -Fx "${SETUPTOOLS_VERSION}" \
+    && dnf -y remove python3-pip \
+    && dnf clean all \
+    && rm -rf /var/cache/yum
+
 FROM updated_base as builder
 
 LABEL stage="build"
@@ -67,11 +83,13 @@ WORKDIR ${SRC_DIR}
 COPY . ${SRC_DIR}
 
 # Build executable
-RUN make cephcsi
+RUN make cephcsi CSI_IMAGE_VERSION="${CSI_IMAGE_VERSION}"
 
 #-- Final container
 FROM updated_base
 
+ARG CSI_IMAGE_VERSION
+ARG GO_ARCH
 ARG SRC_DIR
 
 LABEL maintainers="Ceph-CSI Authors" \

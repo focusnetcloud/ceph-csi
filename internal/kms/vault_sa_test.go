@@ -25,7 +25,7 @@ import (
 
 func TestVaultTenantSAKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeVaultTenantSA]
+	_, ok := kmsManager.lookupProvider(kmsTypeVaultTenantSA)
 	require.True(t, ok)
 }
 

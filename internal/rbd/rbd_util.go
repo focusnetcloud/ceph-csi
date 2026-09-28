@@ -1208,7 +1208,7 @@ func genSnapFromSnapID(
 // updateSnapshotDetails will copy the details from the rbdVolume to the
 // rbdSnapshot. example copying size from rbdVolume to rbdSnapshot.
 func updateSnapshotDetails(ctx context.Context, rbdSnap *rbdSnapshot) error {
-	vol := rbdSnap.toVolume()
+	vol := rbdSnap.toVolumeWithoutEncryption()
 	err := vol.Connect(rbdSnap.conn.Creds)
 	if err != nil {
 		return err

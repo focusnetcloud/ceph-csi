@@ -26,6 +26,20 @@ import (
 	"github.com/ceph/ceph-csi/pkg/util/crypto"
 )
 
+func TestVolumeMapper(t *testing.T) {
+	t.Parallel()
+
+	mapper, mapperPath := VolumeMapper("volume-id")
+	require.Equal(t,
+		"luks-rbd-99d14774c29025525738d7cd61dbe77fea590534ed4f9ef9773eb11f9b24763e",
+		mapper)
+	require.Equal(t, "/dev/mapper/"+mapper, mapperPath)
+	require.Len(t, mapper, len(mapperFilePrefix)+(2*32))
+
+	otherMapper, _ := VolumeMapper("other-volume-id")
+	require.NotEqual(t, mapper, otherMapper)
+}
+
 func TestGenerateNewEncryptionPassphrase(t *testing.T) {
 	t.Parallel()
 	b64Passphrase, err := generateNewEncryptionPassphrase(defaultEncryptionPassphraseSize)

@@ -204,6 +204,6 @@ func TestWorkflowSecretsMetadataKMS(t *testing.T) {
 
 func TestSecretsMetadataKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeSecretsMetadata]
+	_, ok := kmsManager.lookupProvider(kmsTypeSecretsMetadata)
 	require.True(t, ok)
 }

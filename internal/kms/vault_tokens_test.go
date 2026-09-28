@@ -232,7 +232,7 @@ func TestTransformConfigDefaults(t *testing.T) {
 
 func TestVaultTokensKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeVaultTokens]
+	_, ok := kmsManager.lookupProvider(kmsTypeVaultTokens)
 	require.True(t, ok)
 }
 

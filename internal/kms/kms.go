@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/ceph/ceph-csi/internal/util/k8s"
 )
@@ -231,6 +232,7 @@ type Provider struct {
 }
 
 type kmsProviderList struct {
+	mu        sync.RWMutex
 	providers map[string]Provider
 }
 
@@ -241,23 +243,36 @@ var kmsManager = kmsProviderList{providers: map[string]Provider{}}
 // Provider.Initializer function will get called when a new instance of the
 // KMS is required.
 func RegisterProvider(provider Provider) bool {
-	// validate uniqueness of the UniqueID
+	return kmsManager.registerProvider(provider)
+}
+
+func (kf *kmsProviderList) registerProvider(provider Provider) bool {
 	if provider.UniqueID == "" {
 		panic("a provider MUST set a UniqueID")
 	}
-	_, ok := kmsManager.providers[provider.UniqueID]
-	if ok {
-		panic("duplicate registration of Provider.UniqueID: " + provider.UniqueID)
-	}
-
-	// validate the Initializer
 	if provider.Initializer == nil {
 		panic("a provider MUST have an Initializer")
 	}
 
-	kmsManager.providers[provider.UniqueID] = provider
+	kf.mu.Lock()
+	defer kf.mu.Unlock()
+	if _, ok := kf.providers[provider.UniqueID]; ok {
+		panic("duplicate registration of Provider.UniqueID: " + provider.UniqueID)
+	}
+	if kf.providers == nil {
+		kf.providers = make(map[string]Provider)
+	}
+	kf.providers[provider.UniqueID] = provider
 
 	return true
+}
+
+func (kf *kmsProviderList) lookupProvider(name string) (Provider, bool) {
+	kf.mu.RLock()
+	defer kf.mu.RUnlock()
+	provider, ok := kf.providers[name]
+
+	return provider, ok
 }
 
 // buildKMS creates a new Provider instance, based on the configuration that
@@ -273,7 +288,10 @@ func (kf *kmsProviderList) buildKMS(
 		return nil, err
 	}
 
-	provider, ok := kf.providers[providerName]
+	// Copy the provider while holding the registry lock, then release it before
+	// invoking the initializer. Initializers may perform slow work or register
+	// other providers.
+	provider, ok := kf.lookupProvider(providerName)
 	if !ok {
 		return nil, fmt.Errorf("could not find KMS provider %q",
 			providerName)
@@ -296,7 +314,11 @@ func (kf *kmsProviderList) buildKMS(
 }
 
 func GetDefaultKMS(secrets map[string]string) (EncryptionKMS, error) {
-	provider, ok := kmsManager.providers[DefaultKMSType]
+	return kmsManager.getDefaultKMS(secrets)
+}
+
+func (kf *kmsProviderList) getDefaultKMS(secrets map[string]string) (EncryptionKMS, error) {
+	provider, ok := kf.lookupProvider(DefaultKMSType)
 	if !ok {
 		return nil, fmt.Errorf("could not find KMS provider %q", DefaultKMSType)
 	}

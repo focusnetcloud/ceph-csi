@@ -1,0 +1,235 @@
+---
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Dependency-Scanning.gitlab-ci.yml
+
+image: golang:1.26.6-trixie@sha256:b75d466dd608587fd66cca705a307ba65b889827d06ad61d6a75f0482b51b7c7
+
+stages:
+  - validate
+  - test
+  - build
+  - scan
+  - release
+
+variables:
+  CGO_ENABLED: "1"
+  GO111MODULE: "on"
+  DEBIAN_FRONTEND: noninteractive
+  FOCUSNET_VERSION: "v3.17.1-focusnet.${CI_PIPELINE_IID}"
+  RELEASE_IMAGE: "harbor.cloud.focusnet.de/ceph-csi/ceph-csi"
+  RELEASE_BASE_IMAGE: "quay.io/ceph/ceph:v20@sha256:6bb1c8a42fbc0bf87938946990b65174466997bc11c31eb5a323225a779fd8f9"
+  IMAGE_SCAN_SEVERITY: "HIGH,CRITICAL"
+
+kms-race:
+  stage: validate
+  interruptible: true
+  script:
+    - go test -mod=vendor -race ./internal/kms
+
+kms-vet:
+  stage: validate
+  interruptible: true
+  script:
+    - go vet -mod=vendor ./internal/kms
+
+upstream-validation:
+  stage: validate
+  interruptible: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v3\.17\.1-focusnet\.[0-9]+(-rc\.[0-9]+)?$/'
+  before_script:
+    - apt-get update
+    - >-
+      apt-get install --yes --no-install-recommends
+      ca-certificates codespell curl libcephfs-dev librados-dev librbd-dev
+      pylint python3-prettytable ruby-mdl shellcheck yamllint
+    - >-
+      go install
+      github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.9.0
+    - >-
+      curl -fsSLo /tmp/helm.tar.gz
+      https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz
+    - >-
+      printf '%s  %s\n'
+      a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+      /tmp/helm.tar.gz | sha256sum -c -
+    - tar -xzf /tmp/helm.tar.gz -C /tmp
+    - install /tmp/linux-amd64/helm /usr/local/bin/helm
+  script:
+    - make test
+
+build-cephcsi:
+  stage: build
+  interruptible: true
+  before_script:
+    - apt-get update
+    - >-
+      apt-get install --yes --no-install-recommends
+      libcephfs-dev librados-dev librbd-dev
+  script:
+    - export BUILD_VERSION="${CI_COMMIT_TAG:-${FOCUSNET_VERSION}}"
+    - >-
+      make cephcsi CSI_IMAGE_VERSION="${BUILD_VERSION}"
+      GIT_COMMIT="${CI_COMMIT_SHA}"
+    - test -x _output/cephcsi
+    - _output/cephcsi --version | tee _output/version.txt
+    - >-
+      grep -Fx "Cephcsi Version: ${BUILD_VERSION}" _output/version.txt
+    - >-
+      grep -Fx "Git Commit: ${CI_COMMIT_SHA}" _output/version.txt
+  artifacts:
+    paths:
+      - _output/cephcsi
+      - _output/version.txt
+    expire_in: 1 day
+
+release-image-build:
+  stage: build
+  image: quay.io/buildah/stable@sha256:b2cc5bdfae5ac8ca0c737ed8b9b5d98ecfd320d3e2667fee545951afa21d8954
+  interruptible: false
+  variables:
+    BUILDAH_FORMAT: docker
+    BUILDAH_ISOLATION: chroot
+    DOCKER_CONFIG: /root/.docker
+    REGISTRY_AUTH_FILE: /root/.docker/config.json
+    STORAGE_DRIVER: vfs
+  rules: &release-rules
+    - if: '$CI_COMMIT_TAG =~ /^v3\.17\.1-focusnet\.[0-9]+$/'
+  before_script:
+    - test -n "${HARBOR_USERNAME}" && test -n "${HARBOR_PASSWORD}"
+    - mkdir -p "${DOCKER_CONFIG}"
+    - >-
+      printf '%s' "${HARBOR_PASSWORD}" |
+      buildah login --authfile "${REGISTRY_AUTH_FILE}"
+      --username "${HARBOR_USERNAME}" --password-stdin harbor.cloud.focusnet.de
+  script:
+    - export CANDIDATE_IMAGE="${RELEASE_IMAGE}:candidate-${CI_COMMIT_SHA}"
+    - >-
+      buildah bud --platform linux/amd64 --file deploy/cephcsi/image/Dockerfile
+      --build-arg BASE_IMAGE="${RELEASE_BASE_IMAGE}"
+      --build-arg GO_ARCH=amd64
+      --build-arg CSI_IMAGE_NAME="${RELEASE_IMAGE}"
+      --build-arg CSI_IMAGE_VERSION="${CI_COMMIT_TAG}"
+      --build-arg GIT_COMMIT="${CI_COMMIT_SHA}"
+      --tag "${CANDIDATE_IMAGE}" .
+    - >-
+      buildah push --digestfile release-image.digest
+      "${CANDIDATE_IMAGE}" "docker://${CANDIDATE_IMAGE}"
+    - grep -Eq '^sha256:[0-9a-f]{64}$' release-image.digest
+  artifacts:
+    paths:
+      - release-image.digest
+    expire_in: 1 week
+
+release-sbom:
+  stage: scan
+  image:
+    name: anchore/syft:v1.33.0-debug@sha256:421a1367ee81b35b094defc7c1c42774e9f0c2f818e278848175015987c4a034
+    entrypoint: [""]
+  rules: *release-rules
+  needs:
+    - job: release-image-build
+      artifacts: true
+  variables:
+    SYFT_REGISTRY_AUTH_USERNAME: "${HARBOR_USERNAME}"
+    SYFT_REGISTRY_AUTH_PASSWORD: "${HARBOR_PASSWORD}"
+    SYFT_FILE_METADATA_SELECTION: "none"
+  script:
+    - export IMAGE_REF="${RELEASE_IMAGE}@$(cat release-image.digest)"
+    - /syft scan "${IMAGE_REF}" --output cyclonedx-json=release-sbom.cdx.json
+  artifacts:
+    paths:
+      - release-sbom.cdx.json
+    reports:
+      cyclonedx: release-sbom.cdx.json
+    expire_in: 1 year
+
+release-image-scan:
+  stage: scan
+  image:
+    name: aquasec/trivy:0.66.0@sha256:086971aaf400beebd94e8300fd8ea623774419597169156cec56eec5b00dfb1e
+    entrypoint: [""]
+  rules: *release-rules
+  needs:
+    - job: release-image-build
+      artifacts: true
+  variables:
+    TRIVY_USERNAME: "${HARBOR_USERNAME}"
+    TRIVY_PASSWORD: "${HARBOR_PASSWORD}"
+    TRIVY_NO_PROGRESS: "true"
+  script:
+    - export IMAGE_REF="${RELEASE_IMAGE}@$(cat release-image.digest)"
+    - >-
+      trivy image --exit-code 1 --severity "${IMAGE_SCAN_SEVERITY}"
+      --format json --output release-image-scan.json "${IMAGE_REF}"
+  artifacts:
+    when: always
+    paths:
+      - release-image-scan.json
+    expire_in: 1 year
+
+release-image-publish:
+  stage: release
+  image: quay.io/buildah/stable@sha256:b2cc5bdfae5ac8ca0c737ed8b9b5d98ecfd320d3e2667fee545951afa21d8954
+  interruptible: false
+  variables:
+    BUILDAH_FORMAT: docker
+    BUILDAH_ISOLATION: chroot
+    DOCKER_CONFIG: /root/.docker
+    REGISTRY_AUTH_FILE: /root/.docker/config.json
+    STORAGE_DRIVER: vfs
+  rules: *release-rules
+  needs:
+    - job: release-image-build
+      artifacts: true
+    - job: release-sbom
+      artifacts: true
+    - job: release-image-scan
+      artifacts: true
+  before_script:
+    - test -n "${HARBOR_USERNAME}" && test -n "${HARBOR_PASSWORD}"
+    - test -n "${COSIGN_PRIVATE_KEY}" && test -n "${COSIGN_PUBLIC_KEY}"
+    - dnf install --assumeyes curl && dnf clean all
+    - mkdir -p "${DOCKER_CONFIG}"
+    - >-
+      printf '%s' "${HARBOR_PASSWORD}" |
+      buildah login --authfile "${REGISTRY_AUTH_FILE}"
+      --username "${HARBOR_USERNAME}" --password-stdin harbor.cloud.focusnet.de
+    - >-
+      curl -fsSLo /usr/local/bin/cosign
+      https://github.com/sigstore/cosign/releases/download/v2.6.0/cosign-linux-amd64
+    - >-
+      printf '%s  %s\n'
+      ea5c65f99425d6cfbb5c4b5de5dac035f14d09131c1a0ea7c7fc32eab39364f9
+      /usr/local/bin/cosign | sha256sum -c -
+    - chmod +x /usr/local/bin/cosign
+  script:
+    - export DIGEST="$(cat release-image.digest)"
+    - export DIGEST_REF="${RELEASE_IMAGE}@${DIGEST}"
+    - cosign sign --yes --key "${COSIGN_PRIVATE_KEY}" "${DIGEST_REF}"
+    - >-
+      cosign verify --key "${COSIGN_PUBLIC_KEY}" "${DIGEST_REF}"
+      > signature-verification.json
+    - export IMAGE_ID="$(buildah pull --quiet "docker://${DIGEST_REF}")"
+    - buildah tag "${IMAGE_ID}" "${RELEASE_IMAGE}:${CI_COMMIT_TAG}"
+    - >-
+      buildah push --digestfile published-image.digest
+      "${RELEASE_IMAGE}:${CI_COMMIT_TAG}"
+      "docker://${RELEASE_IMAGE}:${CI_COMMIT_TAG}"
+    - cmp release-image.digest published-image.digest
+    - >-
+      cosign verify --key "${COSIGN_PUBLIC_KEY}" "${DIGEST_REF}"
+      > signature-verification.json
+    - >-
+      printf 'repository=%s\ntag=%s\ncommit=%s\ndigest=%s\n'
+      "${RELEASE_IMAGE}" "${CI_COMMIT_TAG}" "${CI_COMMIT_SHA}" "${DIGEST}"
+      > release.txt
+  artifacts:
+    paths:
+      - release.txt
+      - release-image.digest
+      - release-sbom.cdx.json
+      - release-image-scan.json
+      - signature-verification.json
+    expire_in: never

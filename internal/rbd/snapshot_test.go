@@ -17,12 +17,51 @@ limitations under the License.
 package rbd
 
 import (
+	"context"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/ceph/ceph-csi/internal/kms"
 	"github.com/ceph/ceph-csi/internal/rbd/types"
+	"github.com/ceph/ceph-csi/internal/util"
 )
+
+type destroyTrackingKMS struct {
+	destroyed bool
+}
+
+func (tracker *destroyTrackingKMS) Destroy() {
+	tracker.destroyed = true
+}
+
+func (tracker *destroyTrackingKMS) RequiresDEKStore() kms.DEKStoreType {
+	return kms.DEKStoreIntegrated
+}
+
+func (tracker *destroyTrackingKMS) EncryptDEK(_ context.Context, _, plainDEK string) (string, error) {
+	return plainDEK, nil
+}
+
+func (tracker *destroyTrackingKMS) DecryptDEK(_ context.Context, _, encryptedDEK string) (string, error) {
+	return encryptedDEK, nil
+}
+
+func (tracker *destroyTrackingKMS) GetSecret(_ context.Context, _ string) (string, error) {
+	return "", nil
+}
+
+func (tracker *destroyTrackingKMS) StoreDEK(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (tracker *destroyTrackingKMS) FetchDEK(_ context.Context, _ string) (string, error) {
+	return "", nil
+}
+
+func (tracker *destroyTrackingKMS) RemoveDEK(_ context.Context, _ string) error {
+	return nil
+}
 
 func TestToCSISnapshot(t *testing.T) {
 	t.Parallel()
@@ -84,6 +123,36 @@ func TestToCSISnapshot(t *testing.T) {
 				t.Errorf("ToCSI() error = %v, unrecogniswantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestSnapshotToVolumeWithoutEncryptionDoesNotDestroySnapshotKMS(t *testing.T) {
+	t.Parallel()
+
+	blockKMS := &destroyTrackingKMS{}
+	blockEncryption, err := util.NewVolumeEncryption("block", blockKMS, nil)
+	if err != nil {
+		t.Fatalf("failed to configure block encryption: %v", err)
+	}
+	fileKMS := &destroyTrackingKMS{}
+	fileEncryption, err := util.NewVolumeEncryption("file", fileKMS, nil)
+	if err != nil {
+		t.Fatalf("failed to configure file encryption: %v", err)
+	}
+	snapshot := &rbdSnapshot{rbdImage: rbdImage{
+		blockEncryption: blockEncryption,
+		fileEncryption:  fileEncryption,
+	}}
+
+	volume := snapshot.toVolumeWithoutEncryption()
+	volume.Destroy(t.Context())
+	if blockKMS.destroyed || fileKMS.destroyed {
+		t.Fatal("destroying metadata-only volume destroyed snapshot KMS")
+	}
+
+	snapshot.Destroy(t.Context())
+	if !blockKMS.destroyed || !fileKMS.destroyed {
+		t.Fatal("destroying snapshot did not destroy its KMS")
 	}
 }
 

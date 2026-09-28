@@ -155,6 +155,17 @@ func (rbdSnap *rbdSnapshot) toVolume() *rbdVolume {
 	}
 }
 
+// toVolumeWithoutEncryption returns a volume for operations that only need
+// image metadata. It must not share encryption objects because destroying the
+// temporary volume would also destroy the snapshot's KMS provider.
+func (rbdSnap *rbdSnapshot) toVolumeWithoutEncryption() *rbdVolume {
+	volume := rbdSnap.toVolume()
+	volume.blockEncryption = nil
+	volume.fileEncryption = nil
+
+	return volume
+}
+
 func (rbdSnap *rbdSnapshot) ToCSI(ctx context.Context) (*csi.Snapshot, error) {
 	switch {
 	case rbdSnap.VolID == "":

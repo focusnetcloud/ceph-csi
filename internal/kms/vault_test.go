@@ -87,6 +87,8 @@ func TestSetConfigString(t *testing.T) {
 func TestDefaultVaultDestroyKeys(t *testing.T) {
 	t.Parallel()
 
+	const vaultDestroyKeysDisabled = "false"
+
 	vc := &vaultConnection{}
 	config := make(map[string]any)
 	config["vaultAddress"] = "https://vault.test.example.com"
@@ -98,7 +100,7 @@ func TestDefaultVaultDestroyKeys(t *testing.T) {
 	require.True(t, ok)
 
 	// setting vaultDestroyKeys to !true should remove the loss.DestroySecret entry
-	config["vaultDestroyKeys"] = "false"
+	config["vaultDestroyKeys"] = vaultDestroyKeysDisabled
 	err = vc.initConnection(config)
 	require.NoError(t, err)
 	keyContext = vc.getDeleteKeyContext()
@@ -108,6 +110,6 @@ func TestDefaultVaultDestroyKeys(t *testing.T) {
 
 func TestVaultKMSRegistered(t *testing.T) {
 	t.Parallel()
-	_, ok := kmsManager.providers[kmsTypeVault]
+	_, ok := kmsManager.lookupProvider(kmsTypeVault)
 	require.True(t, ok)
 }
