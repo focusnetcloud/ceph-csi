@@ -1,5 +1,7 @@
 # AGENTS.md
 
+As of 2026-12-30, verified against the code
+
 This file provides guidance to AI agents (including Claude Code from
 claude.ai/code) when working with code in this repository.
 
@@ -9,6 +11,77 @@ Ceph-CSI implements Container Storage Interface (CSI) drivers for Ceph
 storage, enabling dynamic provisioning and management of Ceph volumes in
 Kubernetes. The project supports multiple storage types: RBD (block),
 CephFS (filesystem), NFS, and NVMeoF, all packaged in a single binary.
+The OpenBao Transit provider wraps RBD data encryption keys using an external
+OpenBao service. The release pipeline ends at the image registry. Cluster
+rollout is outside that pipeline.
+
+## Where to start
+
+| Topic | Path |
+| --- | --- |
+| Executable and driver selection | `cmd/cephcsi.go` |
+| RBD, CephFS, NFS, and NVMe-oF drivers | `internal/rbd/`, `internal/cephfs/`, `internal/nfs/`, `internal/nvmeof/` |
+| CSI server registration and volume journal | `internal/csi-common/`, `internal/journal/` |
+| Cluster configuration and KMS lookup | `internal/util/csiconfig.go`, `internal/kms/kms.go` |
+| OpenBao Transit provider and tests | `internal/kms/vault_transit.go`, `internal/kms/vault_transit_test.go` |
+| Kubernetes manifests and Helm charts | `deploy/`, `charts/` |
+| Deployment manifest generation | `api/deploy/`, `deploy/Makefile`, `tools/yamlgen/main.go` |
+| Builds, CI, and end-to-end tests | `Makefile`, `.gitlab-ci.yml`, `.github/workflows/`, `e2e/` |
+
+Use `rg --no-ignore` to search the design proposals in `docs/design/proposals/`.
+
+## Main workflows
+
+### RBD volume provisioning and mounting
+
+1. The provisioner starts `cephcsi` with `--type=rbd --controllerserver=true`.
+1. `CreateVolume` checks the journal for an existing volume. For a new
+   volume, it reserves the name, creates the backing image, and returns the
+   CSI volume ID. If creation fails, the controller attempts to undo the
+   reservation.
+1. The DaemonSet starts `cephcsi` with `--type=rbd --nodeserver=true`.
+   `NodeStageVolume` prepares the device and `NodePublishVolume` mounts the
+   staged volume at the workload target.
+
+### RBD block encryption with OpenBao Transit
+
+1. In the StorageClass, enable `encrypted` and set `encryptionKMSID` to the
+   KMS configuration section whose `encryptionKMSType` is `openbao-transit`.
+   The provider rejects unknown options, including `KMS_PROVIDER`.
+1. The RBD provisioner and node plugin mount the KMS configuration and a
+   projected service account JWT. The provider reads the configured JWT file
+   and authenticates to OpenBao over verified TLS.
+1. OpenBao wraps the data encryption key with the CSI volume ID as associated
+   data. RBD stores the ciphertext in image metadata and retrieves it for
+   unwrapping before opening the volume.
+
+## Delivery
+
+- A push to any branch in the GitLab project, including a merge into
+  `focusnet/v3.17.1-openbao-transit`, runs the KMS race test, the vet check and
+  the included SAST and dependency scanning templates, and builds the versioned
+  binary as a CI artifact. A merge on GitHub starts no GitHub workflow for this
+  branch. How commits reach GitLab is not documented in this repository.
+- Push a new `v3.17.1-focusnet.<number>` tag to the GitLab project to start an
+  image release. It has no manual approval step, and the publish job does not
+  check whether the tag already exists in the registry, so never reuse a number.
+  GitLab automatically runs `make test`, builds and pushes a Linux amd64
+  candidate image, generates a software bill of materials, and scans for high
+  and critical vulnerabilities. After those jobs succeed, GitLab signs the
+  digest and publishes the release tag. Tags ending in `-rc.<number>` also run
+  `make test` and stop at the binary build.
+- The release image is available in the registry after the publish job pushes
+  its tag. Use the digest recorded in the job's `release.txt` artifact. The
+  GitHub publishing workflow is restricted to upstream `ceph/ceph-csi`.
+
+## Pitfalls
+
+- OpenBao Transit supports RBD block encryption. RBD file encryption requires
+  `GetSecret`, which this provider does not implement.
+- Preserve the KMS configuration, volume ID, and encrypted key metadata for
+  existing volumes. Transit needs the original volume ID to unwrap the key.
+- Run end-to-end tests against dedicated test clusters. The suite can delete
+  Kubernetes storage resources and Ceph users during cleanup.
 
 ## Build Commands
 
@@ -44,10 +117,39 @@ The built binary will be in `_output/` directory.
 
 - `GO_TAGS`: Build tags (default: ceph version + ceph_preview)
 - `CONTAINERIZED`: Set to "yes" for containerized builds
-- `CSI_IMAGE_NAME`: Container image name (default: quay.io/cephcsi/cephcsi)
-- `CSI_IMAGE_VERSION`: From build.env, default "canary"
+- `ENV_CSI_IMAGE_NAME`: Overrides the default image name in `Makefile`.
+- `CSI_IMAGE_VERSION`: Defaults to the version in `build.env`.
 
 ## Testing
+
+### Commands used by CI
+
+GitLab runs the KMS checks and adds `make test` on matching release and
+release candidate tags. See `.gitlab-ci.yml` for the tag rules.
+
+```bash
+go test -mod=vendor -race ./internal/kms
+go vet -mod=vendor ./internal/kms
+make test
+```
+
+The GitHub workflows under `.github/workflows/` use these commands. Their pull
+request filter `'*'` does not match base branches with a slash, so pull requests
+into `focusnet/v3.17.1-openbao-transit` do not start them. Run the commands
+yourself before merging.
+
+```bash
+make containerized-test TARGET=go-test
+make containerized-test TARGET=go-test-api
+make containerized-test TARGET=go-lint
+make containerized-test TARGET=lint-extras
+make containerized-test TARGET=codespell
+make containerized-test TARGET=mod-check
+make containerized-test TARGET=link-check
+make containerized-build TARGET=e2e.test
+make generate-deploy
+make check-all-committed
+```
 
 ### Unit Tests (Containerized - Recommended)
 
@@ -127,7 +229,8 @@ Each driver implements the CSI spec with three main components:
 - `internal/rbd/` - RBD CSI driver implementation
 - `internal/nfs/` - NFS CSI driver implementation
 - `internal/nvmeof/` - NVMe-oF CSI driver implementation
-- `internal/util/` - Shared utilities (connection, journal, encryption, KMS)
+- `internal/util/` - Shared utilities for Ceph connections, configuration,
+  and volume encryption
 - `internal/csi-common/` - Common CSI server implementations
 - `internal/journal/` - Volume journaling for idempotency
 - `internal/kms/` - Key Management System integrations (Vault, AWS, Azure, etc.)
@@ -135,7 +238,8 @@ Each driver implements the CSI spec with three main components:
 #### Testing & Deployment
 
 - `e2e/` - End-to-end tests with Ginkgo framework
-- `deploy/` - Kubernetes deployment manifests (YAML templates, Helm charts)
+- `deploy/` - Kubernetes deployment manifests
+- `charts/` - Helm charts
 - `scripts/` - Build, test, and deployment scripts
 
 #### Other
@@ -160,7 +264,8 @@ update all modules.
 
 ### Prerequisites
 
-- Go 1.25.0+ (see build.env for exact version)
+- Go 1.26.0 or later as required by `go.mod`. See `build.env` for the pinned
+  container build version.
 - CGO must be enabled (`CGO_ENABLED=1`) - required for go-ceph bindings
 - Ceph development libraries: `librados-devel`, `librbd-devel`,
   `libcephfs-devel`
@@ -217,14 +322,13 @@ import (
 
 <paragraph(s) with reason/description>
 
-Assisted-by: Claude Code <noreply@anthropic.com>
-Signed-off-by: Your Name <your.email@example.org>
+Assisted-by: <AI tool attribution>
+Signed-off-by: <author identity>
 ```
 
-**Component prefixes**: `cephfs`, `rbd`, `nfs`, `nvmeof`, `doc`, `util`,
-`journal`, `helm`, `deploy`, `build`, `ci`, `e2e`, `cleanup`, `revert`
+The allowed component prefixes are listed in `.commitlintrc.yml`.
 
-- Subject line: max 70 characters
+- Subject line: max 72 characters
 - Body: wrap at 80 characters
 - All commits require DCO sign-off (`git commit -s`)
 - **Add `Assisted-by:` line when AI agents (like Claude Code) helped with
@@ -236,7 +340,8 @@ Signed-off-by: Your Name <your.email@example.org>
 - Provide unit tests for new code
 - Functional tests go in `e2e/` directory
 - Set `CEPH_CSI_RUN_ALL_TESTS=1` to run tests requiring extended permissions
-- CI runs containerized tests automatically on PRs
+- GitHub PR workflows run containerized Go tests and compile the E2E binary, but
+  not for pull requests into `focusnet/v3.17.1-openbao-transit`.
 
 ## Common Development Workflows
 
@@ -269,7 +374,11 @@ all driver types (RBD, CephFS, NFS, NVMeoF).
 
 ### Deployment Manifests
 
-Deployment YAMLs in `deploy/` are generated from templates. To regenerate:
+Only the manifests listed in `deploy/Makefile` are generated from `api/deploy/`
+sources. Edit those sources and regenerate the output. The GitHub job
+`uncommitted-code-check` regenerates the manifests and checks that the working
+tree stays clean, but it does not run for pull requests into
+`focusnet/v3.17.1-openbao-transit`.
 
 ```bash
 make generate-deploy
